@@ -27,13 +27,31 @@ hardware measurements and Android HAL behavior have both been validated.
 
 ## RK3566 test status
 
-The module built against the device's 6.1.141 headers and was loaded only for a
-temporary test. It created both input devices and both misc endpoints, and the
-ALS/PS enable ioctls were independently controllable. However, controlled
-near/far and dark/bright sampling did not show a reliable, repeatable response:
-PS readings fluctuated in free space, and ALS indices varied without a clear
-correlation to the light changes. Treat the driver as experimental; do not
-install it persistently or enable it at boot.
+The module built against the device's 6.1.141 headers and was loaded only for
+temporary tests. It created both input devices and both misc endpoints, and the
+ALS/PS enable ioctls were independently controllable. An initial test did not
+show reliable changes. A later test, with one manually maintained condition
+per run, gave the following results after a 10-second settling period and 15
+one-second samples:
+
+| Condition | ALS index | PS value |
+| --- | --- | --- |
+| Free | 2 | 255 |
+| Hand near | 1 | 57-60 |
+| Free again | 3 | 255 |
+| Covered/dark | 1 | 54 |
+| Bright | 2 | 255 |
+| Hand near again | 1 | 55-56 |
+| Object in contact | 1 | 54 |
+| Bright again | 7 | 255 |
+| Covered/dark again | 1 | 53-54 |
+
+The first run produced all samples, but its test script reported an error
+afterward; the other runs completed successfully. These observations show
+repeatable near/free and dark/bright changes under these conditions, not
+calibrated lux or distance, reliable thresholds, or Android HAL behavior.
+Covering the sensor also affects proximity. Treat the driver as experimental;
+do not install it persistently or enable it at boot.
 
 The device was restored to `gsensor_em3071x`; `lightsensor-level` and
 `/dev/lightsensor` were present afterward. Android HAL/SensorService testing
