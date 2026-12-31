@@ -3,16 +3,19 @@
 #include <linux/compat.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/sensor-dev.h>
 
 #define EM3071X_REG_CONTROL		0x01
+#define EM3071X_REG_INTERRUPT		0x02
 #define EM3071X_REG_PS_LOW		0x03
 #define EM3071X_REG_PS_HIGH		0x04
 #define EM3071X_REG_ALS_LOW		0x05
@@ -21,6 +24,7 @@
 #define EM3071X_REG_PS_DATA		0x08
 #define EM3071X_REG_ALS_DATA_LOW	0x09
 #define EM3071X_REG_ALS_DATA_HIGH	0x0a
+#define EM3071X_REG_RESET		0x0e
 #define EM3071X_REG_PS_OFFSET		0x0f
 #define EM3071X_REG_ID			0x00
 
@@ -31,12 +35,37 @@
 #define EM3071X_PS_CONFIG_MASK		0xf8
 #define EM3071X_PS_LED_SHIFT		3
 #define EM3071X_PS_OFFSET_SHIFT		1
+#define EM3071X_PS_OFFSET_MAX		0x0fU
 
 #define EM3071X_DEFAULT_POLL_MS		100
-#define EM3071X_DEFAULT_PS_LOW		0x18
-#define EM3071X_DEFAULT_PS_HIGH		0xd8
-#define EM3071X_DEFAULT_PS_OFFSET	0x05
+#define EM3071X_DEFAULT_PS_LOW		0x40
+#define EM3071X_DEFAULT_PS_HIGH		0x48
+#define EM3071X_DEFAULT_PS_OFFSET	0x00
 #define EM3071X_DEFAULT_PS_POWER	0x05
+
+/*
+ * EM30718/19 example: registers 0x03/0x04 hold 8-bit PS thresholds.
+ * This driver also uses them to map polled counts, not as interrupt hysteresis.
+ * The example's 8-count gap is smaller than the recommended 10-count gap.
+ * Register 0x0f bits 4:1 control offset; 0 means no crosstalk compensation.
+ * Register 0x01 bits 5:3 select LED drive; 7 is listed as 200 mA (TBD),
+ * not a verified current or safe limit for the installed sensor and board.
+ */
+#define EM3071X_EXAMPLE_PS_POWER	0x07
+
+static bool datasheet_init = true;
+module_param(datasheet_init, bool, 0444);
+MODULE_PARM_DESC(datasheet_init, "Use datasheet initialization order (default on)");
+
+static bool datasheet_ps_example;
+module_param(datasheet_ps_example, bool, 0444);
+MODULE_PARM_DESC(datasheet_ps_example,
+		 "Use experimental PS example LED setting 7 (nominal 200mA TBD)");
+
+static bool ps_example_led5;
+module_param(ps_example_led5, bool, 0444);
+MODULE_PARM_DESC(ps_example_led5,
+		 "Use existing LED setting 5 with datasheet_ps_example");
 
 struct em3071x_data;
 
@@ -44,10 +73,12 @@ struct em3071x_misc {
 	struct miscdevice miscdev;
 	struct em3071x_data *data;
 	bool proximity;
+	bool registered;
 };
 
 struct em3071x_data {
 	struct i2c_client *client;
+	struct kref refcount;
 	struct mutex lock;
 	struct mutex control_lock;
 	struct delayed_work als_work;
@@ -63,12 +94,23 @@ struct em3071x_data {
 	u8 ps_power;
 	int last_als;
 	int last_ps;
+	int last_als_raw;
+	int last_ps_raw;
 	bool als_enabled;
 	bool ps_enabled;
 	bool als_last_valid;
 	bool ps_last_valid;
 	bool suspended;
+	bool removed;
 };
+
+static void em3071x_free(struct kref *refcount)
+{
+	struct em3071x_data *data =
+		container_of(refcount, struct em3071x_data, refcount);
+
+	kfree(data);
+}
 
 static int em3071x_read_reg(struct i2c_client *client, u8 reg, u8 *value)
 {
@@ -150,6 +192,18 @@ static int em3071x_configure_registers(struct em3071x_data *data)
 {
 	int ret;
 
+	if (datasheet_init) {
+		ret = em3071x_write_reg(data->client, EM3071X_REG_CONTROL, 0x00);
+		if (ret)
+			return ret;
+		ret = em3071x_write_reg(data->client, EM3071X_REG_INTERRUPT, 0x00);
+		if (ret)
+			return ret;
+		ret = em3071x_write_reg(data->client, EM3071X_REG_RESET, 0x00);
+		if (ret)
+			return ret;
+	}
+
 	ret = em3071x_write_reg(data->client, EM3071X_REG_PS_LOW,
 				data->ps_threshold_low);
 	if (ret)
@@ -176,7 +230,8 @@ static int em3071x_configure_registers(struct em3071x_data *data)
 	return em3071x_write_reg(data->client, EM3071X_REG_ALS_HIGH, 0xff);
 }
 
-static int em3071x_read_als_index(struct em3071x_data *data, int *index)
+static int em3071x_read_als_index(struct em3071x_data *data, int *index,
+				  int *raw_value)
 {
 	u8 low;
 	u8 high;
@@ -191,6 +246,7 @@ static int em3071x_read_als_index(struct em3071x_data *data, int *index)
 		return ret;
 
 	raw = ((high & 0x0f) << 8) | low;
+	*raw_value = raw;
 	if (raw <= 10)
 		*index = 0;
 	else if (raw <= 60)
@@ -211,7 +267,8 @@ static int em3071x_read_als_index(struct em3071x_data *data, int *index)
 	return 0;
 }
 
-static int em3071x_read_ps_value(struct em3071x_data *data, int *value)
+static int em3071x_read_ps_value(struct em3071x_data *data, int *value,
+				 int *raw_value)
 {
 	u8 raw;
 	int ret;
@@ -220,6 +277,7 @@ static int em3071x_read_ps_value(struct em3071x_data *data, int *value)
 	if (ret)
 		return ret;
 
+	*raw_value = raw;
 	if (raw >= data->ps_threshold_high)
 		*value = 0;
 	else if (raw <= data->ps_threshold_low)
@@ -233,12 +291,14 @@ static int em3071x_read_ps_value(struct em3071x_data *data, int *value)
 static int em3071x_report_als_locked(struct em3071x_data *data)
 {
 	int index;
+	int raw;
 	int ret;
 
-	ret = em3071x_read_als_index(data, &index);
+	ret = em3071x_read_als_index(data, &index, &raw);
 	if (ret)
 		return ret;
 
+	data->last_als_raw = raw;
 	if (!data->als_last_valid || data->last_als != index) {
 		input_report_abs(data->als_input, ABS_MISC, index);
 		input_sync(data->als_input);
@@ -252,12 +312,14 @@ static int em3071x_report_als_locked(struct em3071x_data *data)
 static int em3071x_report_ps_locked(struct em3071x_data *data)
 {
 	int value;
+	int raw;
 	int ret;
 
-	ret = em3071x_read_ps_value(data, &value);
+	ret = em3071x_read_ps_value(data, &value, &raw);
 	if (ret)
 		return ret;
 
+	data->last_ps_raw = raw;
 	if (!data->ps_last_valid || data->last_ps != value) {
 		input_report_abs(data->ps_input, ABS_DISTANCE, value);
 		input_sync(data->ps_input);
@@ -267,6 +329,53 @@ static int em3071x_report_ps_locked(struct em3071x_data *data)
 
 	return 0;
 }
+
+static ssize_t em3071x_raw_show(struct device *dev, char *buf, bool proximity)
+{
+	struct em3071x_data *data = dev_get_drvdata(dev);
+	bool enabled, valid;
+	int value;
+	int ret = 0;
+
+	mutex_lock(&data->lock);
+	enabled = proximity ? data->ps_enabled : data->als_enabled;
+	valid = proximity ? data->ps_last_valid : data->als_last_valid;
+	if (data->removed)
+		ret = -ENODEV;
+	else if (!enabled || data->suspended || !valid)
+		ret = -ENODATA;
+	else
+		value = proximity ? data->last_ps_raw : data->last_als_raw;
+	mutex_unlock(&data->lock);
+
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", value);
+}
+
+static ssize_t als_raw_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	return em3071x_raw_show(dev, buf, false);
+}
+static DEVICE_ATTR_RO(als_raw);
+
+static ssize_t ps_raw_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	return em3071x_raw_show(dev, buf, true);
+}
+static DEVICE_ATTR_RO(ps_raw);
+
+static struct attribute *em3071x_raw_attrs[] = {
+	&dev_attr_als_raw.attr,
+	&dev_attr_ps_raw.attr,
+	NULL,
+};
+
+static const struct attribute_group em3071x_raw_group = {
+	.attrs = em3071x_raw_attrs,
+};
 
 static void em3071x_poll(struct em3071x_data *data, bool proximity)
 {
@@ -280,10 +389,15 @@ static void em3071x_poll(struct em3071x_data *data, bool proximity)
 	if (enabled && !data->suspended) {
 		ret = proximity ? em3071x_report_ps_locked(data) :
 				  em3071x_report_als_locked(data);
-		if (ret)
+		if (ret) {
+			if (proximity)
+				data->ps_last_valid = false;
+			else
+				data->als_last_valid = false;
 			dev_err_ratelimited(&data->client->dev,
 					    "%s: sample read failed: %d\n",
 					    proximity ? "PS" : "ALS", ret);
+		}
 	}
 	enabled = enabled && !data->suspended;
 	delay = data->poll_ms;
@@ -319,6 +433,12 @@ static int em3071x_set_enabled(struct em3071x_data *data, bool proximity,
 
 	mutex_lock(&data->control_lock);
 	mutex_lock(&data->lock);
+
+	if (data->removed) {
+		mutex_unlock(&data->lock);
+		mutex_unlock(&data->control_lock);
+		return -ENODEV;
+	}
 
 	if (*enabled == enable)
 		goto out_unlock;
@@ -375,6 +495,11 @@ static int em3071x_set_poll_rate(struct em3071x_data *data, unsigned int delay)
 
 	mutex_lock(&data->control_lock);
 	mutex_lock(&data->lock);
+	if (data->removed) {
+		mutex_unlock(&data->lock);
+		mutex_unlock(&data->control_lock);
+		return -ENODEV;
+	}
 	data->poll_ms = delay;
 	enabled = data->als_enabled && !data->suspended;
 	mutex_unlock(&data->lock);
@@ -384,6 +509,35 @@ static int em3071x_set_poll_rate(struct em3071x_data *data, unsigned int delay)
 		schedule_delayed_work(&data->als_work, msecs_to_jiffies(delay));
 
 	mutex_unlock(&data->control_lock);
+	return 0;
+}
+
+static int em3071x_open(struct inode *inode, struct file *file)
+{
+	struct em3071x_misc *misc =
+		container_of((struct miscdevice *)file->private_data,
+			     struct em3071x_misc, miscdev);
+	struct em3071x_data *data = misc->data;
+	int ret = 0;
+
+	/* misc_open serializes this callback against misc_deregister. */
+	mutex_lock(&data->lock);
+	if (data->removed)
+		ret = -ENODEV;
+	else
+		kref_get(&data->refcount);
+	mutex_unlock(&data->lock);
+
+	return ret;
+}
+
+static int em3071x_release(struct inode *inode, struct file *file)
+{
+	struct em3071x_misc *misc =
+		container_of((struct miscdevice *)file->private_data,
+			     struct em3071x_misc, miscdev);
+
+	kref_put(&misc->data->refcount, em3071x_free);
 	return 0;
 }
 
@@ -403,6 +557,10 @@ static long em3071x_ioctl(struct file *file, unsigned int command,
 	case LIGHTSENSOR_IOCTL_GET_ENABLED:
 	case PSENSOR_IOCTL_GET_ENABLED:
 		mutex_lock(&data->lock);
+		if (data->removed) {
+			mutex_unlock(&data->lock);
+			return -ENODEV;
+		}
 		enabled = misc->proximity ? data->ps_enabled : data->als_enabled;
 		mutex_unlock(&data->lock);
 		return copy_to_user(argp, &enabled, sizeof(enabled)) ? -EFAULT : 0;
@@ -468,6 +626,8 @@ static long em3071x_compat_ioctl(struct file *file, unsigned int command,
 
 static const struct file_operations em3071x_fops = {
 	.owner = THIS_MODULE,
+	.open = em3071x_open,
+	.release = em3071x_release,
 	.unlocked_ioctl = em3071x_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = em3071x_compat_ioctl,
@@ -520,6 +680,7 @@ static void em3071x_unregister_inputs(struct em3071x_data *data)
 static int em3071x_register_misc(struct em3071x_data *data, bool proximity)
 {
 	struct em3071x_misc *misc = proximity ? &data->ps_misc : &data->als_misc;
+	int ret;
 
 	misc->data = data;
 	misc->proximity = proximity;
@@ -528,15 +689,31 @@ static int em3071x_register_misc(struct em3071x_data *data, bool proximity)
 	misc->miscdev.fops = &em3071x_fops;
 	misc->miscdev.parent = &data->client->dev;
 
-	return misc_register(&misc->miscdev);
+	ret = misc_register(&misc->miscdev);
+	if (!ret)
+		misc->registered = true;
+	return ret;
 }
 
 static void em3071x_unregister_misc(struct em3071x_data *data)
 {
-	if (data->ps_misc.miscdev.this_device)
+	if (data->ps_misc.registered) {
 		misc_deregister(&data->ps_misc.miscdev);
-	if (data->als_misc.miscdev.this_device)
+		data->ps_misc.registered = false;
+	}
+	if (data->als_misc.registered) {
 		misc_deregister(&data->als_misc.miscdev);
+		data->als_misc.registered = false;
+	}
+}
+
+static void em3071x_mark_removed(struct em3071x_data *data)
+{
+	mutex_lock(&data->control_lock);
+	mutex_lock(&data->lock);
+	data->removed = true;
+	mutex_unlock(&data->lock);
+	mutex_unlock(&data->control_lock);
 }
 
 static int em3071x_read_dt_u32(struct device *dev, const char *name,
@@ -561,6 +738,12 @@ static int em3071x_read_config(struct em3071x_data *data)
 	u32 value;
 	int ret;
 
+	if (ps_example_led5 && !datasheet_ps_example) {
+		dev_err(&data->client->dev,
+			"ps_example_led5 requires datasheet_ps_example\n");
+		return -EINVAL;
+	}
+
 	ret = em3071x_read_dt_u32(&data->client->dev, "poll_delay_ms",
 				  EM3071X_DEFAULT_POLL_MS, &value);
 	if (ret)
@@ -581,11 +764,18 @@ static int em3071x_read_config(struct em3071x_data *data)
 
 	ret = em3071x_read_dt_u32(&data->client->dev, "ps_offset",
 				  EM3071X_DEFAULT_PS_OFFSET, &value);
-	if (ret || value > (U8_MAX >> EM3071X_PS_OFFSET_SHIFT))
-		return ret ? ret : -EINVAL;
+	if (ret)
+		return ret;
+	if (value > EM3071X_PS_OFFSET_MAX) {
+		dev_err(&data->client->dev, "invalid ps_offset %u (maximum %u)\n",
+			value, EM3071X_PS_OFFSET_MAX);
+		return -EINVAL;
+	}
 	data->ps_offset = value;
 
 	ret = em3071x_read_dt_u32(&data->client->dev, "ps_power",
+				  datasheet_ps_example && !ps_example_led5 ?
+				  EM3071X_EXAMPLE_PS_POWER :
 				  EM3071X_DEFAULT_PS_POWER, &value);
 	if (ret || value > 7)
 		return ret ? ret : -EINVAL;
@@ -597,6 +787,8 @@ static int em3071x_read_config(struct em3071x_data *data)
 	return 0;
 }
 
+static void em3071x_stop(struct em3071x_data *data);
+
 static int em3071x_probe(struct i2c_client *client,
 			 const struct i2c_device_id *id)
 {
@@ -607,11 +799,12 @@ static int em3071x_probe(struct i2c_client *client,
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -EOPNOTSUPP;
 
-	data = devm_kzalloc(&client->dev, sizeof(*data), GFP_KERNEL);
+	data = kzalloc(sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
 
 	data->client = client;
+	kref_init(&data->refcount);
 	mutex_init(&data->lock);
 	mutex_init(&data->control_lock);
 	INIT_DELAYED_WORK(&data->als_work, em3071x_als_work);
@@ -620,30 +813,35 @@ static int em3071x_probe(struct i2c_client *client,
 
 	ret = em3071x_read_config(data);
 	if (ret)
-		return ret;
+		goto err_put;
 
 	ret = em3071x_read_reg(client, EM3071X_REG_ID, &chip_id);
-	if (ret)
-		return dev_err_probe(&client->dev, ret, "failed to read chip id\n");
-	if (chip_id != EM3071X_ID)
-		return dev_err_probe(&client->dev, -ENODEV,
-				     "unexpected chip id 0x%02x\n", chip_id);
+	if (ret) {
+		ret = dev_err_probe(&client->dev, ret, "failed to read chip id\n");
+		goto err_put;
+	}
+	if (chip_id != EM3071X_ID) {
+		ret = dev_err_probe(&client->dev, -ENODEV,
+				    "unexpected chip id 0x%02x\n", chip_id);
+		goto err_put;
+	}
 
 	mutex_lock(&data->lock);
 	ret = em3071x_configure_registers(data);
-	if (!ret)
+	if (!ret && !datasheet_init)
 		ret = em3071x_update_als(data, false);
-	if (!ret)
+	if (!ret && !datasheet_init)
 		ret = em3071x_update_ps(data, false);
 	mutex_unlock(&data->lock);
-	if (ret)
-		return dev_err_probe(&client->dev, ret,
-				     "failed to configure sensor\n");
+	if (ret) {
+		ret = dev_err_probe(&client->dev, ret,
+				    "failed to configure sensor\n");
+		goto err_put;
+	}
 
 	ret = em3071x_register_input(data, false);
 	if (ret)
-		return dev_err_probe(&client->dev, ret,
-				     "failed to register ALS input\n");
+		goto err_inputs;
 	ret = em3071x_register_input(data, true);
 	if (ret)
 		goto err_inputs;
@@ -655,6 +853,10 @@ static int em3071x_probe(struct i2c_client *client,
 	if (ret)
 		goto err_misc;
 
+	ret = sysfs_create_group(&client->dev.kobj, &em3071x_raw_group);
+	if (ret)
+		goto err_misc;
+
 	dev_info(&client->dev,
 		 "combined ALS/PS driver ready; poll=%ums thresholds=%u/%u\n",
 		 data->poll_ms, data->ps_threshold_low,
@@ -662,11 +864,17 @@ static int em3071x_probe(struct i2c_client *client,
 	return 0;
 
 err_misc:
+	em3071x_mark_removed(data);
 	em3071x_unregister_misc(data);
+	em3071x_stop(data);
 err_inputs:
 	em3071x_unregister_inputs(data);
-	return dev_err_probe(&client->dev, ret,
-			     "failed to register sensor endpoints\n");
+	ret = dev_err_probe(&client->dev, ret,
+			    "failed to register sensor endpoints\n");
+err_put:
+	i2c_set_clientdata(client, NULL);
+	kref_put(&data->refcount, em3071x_free);
+	return ret;
 }
 
 static void em3071x_stop(struct em3071x_data *data)
@@ -697,9 +905,13 @@ static void em3071x_remove(struct i2c_client *client)
 {
 	struct em3071x_data *data = i2c_get_clientdata(client);
 
+	sysfs_remove_group(&client->dev.kobj, &em3071x_raw_group);
+	em3071x_mark_removed(data);
 	em3071x_unregister_misc(data);
 	em3071x_stop(data);
 	em3071x_unregister_inputs(data);
+	i2c_set_clientdata(client, NULL);
+	kref_put(&data->refcount, em3071x_free);
 }
 
 static void em3071x_shutdown(struct i2c_client *client)

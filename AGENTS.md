@@ -2,16 +2,11 @@
 
 ## Project map
 
-- `proximity_sensor/` targets the YC-SM41P/RK3566. Its experimental
-  `src/em3071x_combined/` driver uses one I2C client for light and proximity;
-  read its README for build instructions, measured results, and rollback.
-- `proximity_sensor/src/ps_em3071x/` and `proximity_sensor/src/dtbo/` contain
-  the legacy separate proximity driver and overlay. Do not assume they are safe
-  for a device already using the same address for its light sensor.
-- `SMT1019/android_sensor_hal/` and `SMT1019/border_notification_leds/` target
-  a different RK3576/Android 14 panel. Read their respective READMEs before
-  building, deploying, or testing; do not transfer their hardware assumptions
-  to the RK3566.
+- `drivers/em3071x/` holds the YC-SM41P/RK3566 driver,
+  which uses one I2C client for light and proximity; read its README for build
+  instructions, measured results, and rollback. The deployment runs Debian.
+- `INSTALL.md` is the German installation guide; keep it in step with the
+  driver, `deploy/`, and `tests/`.
 
 ## Workflow
 
@@ -55,10 +50,5 @@
 ## Validation entry points
 
 - For the EM3071X module, use the kernel-header build and rollback guidance in
-  `proximity_sensor/src/em3071x_combined/README.md`. Match the running kernel
+  `drivers/em3071x/README.md`. Match the running kernel
   and inspect module compatibility before any load.
-- For the LED daemon, `SMT1019/border_notification_leds/README.md` documents
-  the CMake/CTest host tests and Android build. These tests use a fake backend
-  and do not replace device validation.
-- For the Android sensor HAL, see `SMT1019/android_sensor_hal/README.md` for
-  target prerequisites, preserved artifacts, verification, and rollback.

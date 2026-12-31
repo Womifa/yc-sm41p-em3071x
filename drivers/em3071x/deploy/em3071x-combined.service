@@ -1,0 +1,18 @@
+[Unit]
+Description=Combined EM3071X light and proximity driver
+After=systemd-udevd.service
+Before=input-event-daemon.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=em3071x-combined
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/lib/em3071x-combined/switch.sh start
+ExecStopPost=/usr/local/lib/em3071x-combined/switch.sh restore
+TimeoutStartSec=30
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
