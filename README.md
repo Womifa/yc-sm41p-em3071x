@@ -6,6 +6,9 @@ PoE smart control panel based on the RK3566, running Debian.
 * [Installationsanleitung (German)](./INSTALL.md)
 * [Driver documentation and measurements](./drivers/em3071x/README.md)
 
+Note: the proximity value is
+[not monotonic in distance](./drivers/em3071x/README.md#ps-value-is-not-monotonic-in-distance).
+
 ## Credits and sources
 
 ### Contributions
@@ -13,19 +16,16 @@ PoE smart control panel based on the RK3566, running Debian.
 - [Mark Godwin](https://github.com/MarkGodwin) authored
   [yc-sm41p-tools](https://github.com/MarkGodwin/yc-sm41p-tools), the YC-SM41P
   proximity work that was the starting point for this investigation.
-- [Womifa](https://github.com/Womifa) provided the RK3566 hardware and initial
-  system information, directed and authorized the experimental work, and
-  performed the physical sensor-condition changes during the measurements.
-- GitHub Copilot, an AI assistant working under Womifa's direction, investigated
-  the RK3566 driver architecture, implemented the experimental combined
-  EM3071X driver, built and instrumented its hardware tests, and documented the
-  results and agent workflow. The related commits identify Womifa and Copilot
-  as author and co-author respectively.
+- [Womifa](https://github.com/Womifa) provided the RK3566 hardware and system
+  information, directed and authorized the work, and performed the physical
+  changes during the measurements.
+- GitHub Copilot, an AI assistant working under Womifa's direction,
+  investigated the driver architecture, implemented and tested the combined
+  driver, and wrote the documentation. The related commits identify Womifa and
+  Copilot as author and co-author respectively.
 
 The combined driver and its tests are not part of Mark Godwin's implementation,
-and this repository does not contain his files. See the
-[driver README](./drivers/em3071x/README.md) for the measurement results,
-limitations, and rollback instructions.
+and this repository does not contain his files.
 
 ### External and project references
 
@@ -46,13 +46,10 @@ limitations, and rollback instructions.
   instructions and [AOSP OverlayFS guidance](https://android.googlesource.com/platform/system/core/+/master/fs_mgr/README.overlayfs.md).
 - The [Linux I2C core](https://github.com/rockchip-linux/kernel/blob/develop-6.1/drivers/i2c/i2c-core-base.c)
   was consulted for duplicate-address handling.
-- Womifa supplied EM30713 (2013-03-18), EM30718 (version 1.0,
-  2014-07-08), and EM30719 (version 1.0, 2014-10-08) datasheets for
-  the RK3566 sensor investigation. They remain local in `Datasheets/` and
-  are excluded from Git; they are not distributed with this repository.
-  Their applicability to the particular installed chip remains unconfirmed.
+- The EM30713 (2013-03-18), EM30718 (version 1.0, 2014-07-08) and EM30719
+  (version 1.0, 2014-10-08) datasheets were used. They are not distributed
+  with this repository, and it is unconfirmed which of them matches the
+  installed chip.
 
-The RK3566 experiment also used observations from the connected device.
-Android HAL behavior was not tested on that device. Original source-file
-copyright and license notices remain applicable; see also the repository
-[license](./LICENSE).
+Original source-file copyright and license notices remain applicable; see also
+the repository [license](./LICENSE).

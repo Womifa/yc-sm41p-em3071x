@@ -49,7 +49,7 @@ static int em3071x_write_reg(struct i2c_client *client, uint8_t reg,
 EOF
 	awk '
 		/^static int em3071x_configure_registers\(/ { copying = 1 }
-		/^static int em3071x_read_als_index\(/ && copying { found_end = 1; exit }
+		/^static int em3071x_read_als_value\(/ && copying { found_end = 1; exit }
 		copying { print }
 		END { if (!copying || !found_end) exit 1 }
 	' "$source_file"

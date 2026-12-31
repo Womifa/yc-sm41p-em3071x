@@ -70,9 +70,10 @@ start() {
     for attempt in {1..50}; do
         if [ -c /dev/lightsensor ] && [ -c /dev/psensor ] &&
            [ -r "$device/als_raw" ] && [ -r "$device/ps_raw" ] &&
+           [ -r "$device/als_lux" ] &&
            [ "$(readlink -f /sys/class/misc/lightsensor/device)" = "$parent" ] &&
            [ "$(readlink -f /sys/class/misc/psensor/device)" = "$parent" ] &&
-           input_exists lightsensor-level && input_exists proximity; then
+           input_exists proximity; then
             echo "em3071x-combined: both sensor endpoints registered"
             return 0
         fi

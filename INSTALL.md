@@ -41,6 +41,7 @@ Die folgenden Schritte laufen in `~/em3071x`.
 cd ~/em3071x
 sh tests/init_sequence_test.sh
 sh tests/ps_example_test.sh
+sh tests/als_lux_test.sh
 make -C /usr/src/linux-headers-6.1-rockchip M="$PWD" ARCH=arm64 modules
 /usr/sbin/modinfo -F vermagic em3071x_combined.ko
 ```
@@ -81,8 +82,18 @@ Originaltreibers protokollieren. Das ist bekannt.
 ## Sensorwerte auslesen
 
 Beide Sensoren starten deaktiviert. Ein Programm aktiviert sie per ioctl;
-solange sie aktiv sind, liefern `als_raw` und `ps_raw` unkalibrierte Werte.
-Deaktiviert melden sie `No data available`.
+solange sie aktiv sind, liefern `als_raw` und `ps_raw` Rohwerte und `als_lux`
+die Helligkeit in Lux. Deaktiviert melden sie `No data available`.
+
+Der Lux-Wert ist die
+[nominelle Datenblattkalibrierung](./drivers/em3071x/README.md#lux-value)
+(247 Counts = 100 Lux) und wurde nicht mit einem Luxmeter am Panel geprüft.
+
+Der Näherungswert ist
+[nicht monoton zum Abstand](./drivers/em3071x/README.md#ps-value-is-not-monotonic-in-distance):
+Ein hoher Wert bedeutet „nah“, ein niedriger Wert beweist aber nicht, dass
+nichts da ist. Sehr nahe, besonders dunkle Objekte können wie weit entfernte
+erscheinen.
 
 ```sh
 sudo python3 - <<'EOF'
@@ -102,6 +113,7 @@ try:
     time.sleep(0.5)
     while True:
         print("ALS", open(base + "als_raw").read().strip(),
+              "Lux", open(base + "als_lux").read().strip(),
               "PS", open(base + "ps_raw").read().strip())
         time.sleep(0.5)
 except KeyboardInterrupt:
