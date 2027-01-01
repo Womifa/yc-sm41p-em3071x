@@ -28,6 +28,51 @@ Unlike the original `gsensor_em3071x`, this driver has no `lightsensor-level`
 input device and sends no `ABS_MISC` events. Programs that expect them fail
 visibly; read `als_raw` or `als_lux` instead.
 
+## ALS sampling notifications
+
+After each successful ALS register read, the driver notifies both `als_raw`
+and `als_lux`, even when the value is unchanged. Open either attribute, read it
+once, then wait using `poll()` for `POLLPRI` (sysfs may also report `POLLERR`).
+After a notification, seek to offset zero and read again. ALS must be enabled
+using `/dev/lightsensor`. A failed read is logged and produces no notification;
+use a timeout and check the attribute for `ENODATA` when monitoring a service.
+On resume, ALS notification waits until the enabled PS sensor has also been
+restored and read successfully.
+
+The notification means that the driver obtained a sample, not that the chip
+completed a distinct new conversion. Notifications can be coalesced if the
+consumer is slow; they are not a queue or a conversion counter.
+
+For example, while ALS is enabled by a consumer:
+
+```python
+import os
+import select
+
+fd = os.open("/sys/bus/i2c/devices/3-0024/als_lux", os.O_RDONLY)
+try:
+    poller = select.poll()
+    poller.register(fd, select.POLLPRI | select.POLLERR)
+    print(os.read(fd, 64).decode().strip())
+    while True:
+        if not poller.poll(5000):
+            raise TimeoutError("no ALS sample notification for 5 seconds")
+        os.lseek(fd, 0, os.SEEK_SET)
+        print(os.read(fd, 64).decode().strip())
+finally:
+    os.close(fd)
+```
+
+The driver defaults to a 100 ms delay between polls, initially from device tree
+`poll_delay_ms`, clamped to 5–200 ms. The light sensor's `SET_RATE` ioctl can
+change the shared delay (and therefore the subsequent PS poll delay); scheduling
+and I2C overhead add latency. ALS is also read immediately on enable and resume.
+The EM30718/19 datasheets describe an ALS conversion every 100 ms; the driver
+does not synchronize its polling with conversions or check a conversion-ready
+flag. Reads can repeat or skip conversions, even at a nominal 100 ms. The two
+ALS data bytes are read in separate I2C transactions, so coherence across a
+conversion boundary is not established.
+
 ## Lux value
 
 `als_lux` is `als_raw / 2.47`, following figure 13 on page 22 of the EM30718 and
@@ -115,21 +160,18 @@ polls and does not use them as interrupt hysteresis. Offset values above 15 are
 rejected. According to the datasheet, each offset step removes roughly 32
 counts of signal.
 
-Module parameters (read-only after loading):
-
-| Parameter | Default | Effect |
-| --- | --- | --- |
-| `datasheet_init` | on | Datasheet initialization order: clear `0x01`, `0x02` and `0x0e`, then write thresholds and offset |
-| `datasheet_ps_example` | off | Datasheet example including LED field 7 |
-| `ps_example_led5` | off | With the above, keep LED field 5 |
+Initialization always clears `0x01`, `0x02` and `0x0e` in the datasheet
+example's order, then writes thresholds and offset. The former module parameters
+`datasheet_init`, `datasheet_ps_example` and `ps_example_led5` were removed.
+The LED field defaults to 5; a device-tree `ps_power` override is still supported
+for manual use.
 
 **Do not enable LED field 7** until the sensor variant and the LED, supply and
 board current limits are verified. The datasheets list it as 200 mA with the
 current marked TBD (field 5: 50 mA, also TBD, not measured here). It has never
 been used on this hardware.
 
-The deployment script refuses device-tree overrides, `datasheet_init=0` and the
-two example parameters.
+The deployment script refuses device-tree overrides.
 
 ## Build and test
 
@@ -139,6 +181,7 @@ From the repository root, against the running kernel's headers:
 sh drivers/em3071x/tests/init_sequence_test.sh
 sh drivers/em3071x/tests/ps_example_test.sh
 sh drivers/em3071x/tests/als_lux_test.sh
+sh drivers/em3071x/tests/resume_test.sh
 make -C /usr/src/linux-headers-6.1-rockchip \
     M="$PWD/drivers/em3071x" ARCH=arm64 \
     CROSS_COMPILE=aarch64-linux-gnu- modules
@@ -172,6 +215,8 @@ Installed files:
 * `/usr/local/lib/em3071x-combined/em3071x_combined.ko`
 
 A kernel update requires a rebuild. Update the script and module together.
+This also applies when upgrading from a version that provided the removed
+module parameters: the old script expects parameters the new module lacks.
 
 To return to the original driver:
 

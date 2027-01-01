@@ -31,7 +31,7 @@ input_exists() {
 }
 
 start() {
-    local compatible vermagic property parameter attempt parent
+    local compatible vermagic property attempt parent
 
     [ -d "$device" ] || fail "I2C client 3-0024 is missing"
     [ "$(driver_name)" = gsensor_em3071x ] ||
@@ -59,13 +59,6 @@ start() {
     /usr/sbin/insmod "$module"
     [ "$(driver_name)" = em3071x_combined ] ||
         fail "combined driver did not bind"
-    [ "$(cat /sys/module/em3071x_combined/parameters/datasheet_init)" = Y ] ||
-        fail "datasheet initialization is not enabled"
-    for parameter in datasheet_ps_example ps_example_led5; do
-        [ "$(cat "/sys/module/em3071x_combined/parameters/$parameter")" = N ] ||
-            fail "unexpected enabled parameter: $parameter"
-    done
-
     parent=$(readlink -f "$device")
     for attempt in {1..50}; do
         if [ -c /dev/lightsensor ] && [ -c /dev/psensor ] &&

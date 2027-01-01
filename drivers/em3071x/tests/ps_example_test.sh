@@ -21,7 +21,9 @@ typedef uint32_t u32;
 #define dev_err(dev, ...) ((void)(dev))
 
 EOF
-	grep -E '^#define EM3071X_(REG_|PS_ENABLE|PS_CONFIG_MASK|PS_LED_SHIFT|PS_OFFSET_SHIFT|PS_OFFSET_MAX|DEFAULT_|EXAMPLE_)' "$source_file"
+	sed -n '/^enum em3071x_register {/,/^};/p' "$source_file"
+	sed -n '/^enum em3071x_ps_led_drive {/,/^};/p' "$source_file"
+	grep -E '^#define EM3071X_(PS_ENABLE|PS_CONFIG_MASK|PS_LED_SHIFT|PS_OFFSET_SHIFT|PS_OFFSET_MAX|DEFAULT_)' "$source_file"
 	cat <<'EOF'
 
 struct device { bool overrides; };
@@ -31,9 +33,7 @@ struct em3071x_data {
 	unsigned int poll_ms;
 	u8 ps_threshold_low, ps_threshold_high, ps_offset, ps_power;
 };
-static bool datasheet_ps_example;
-static bool ps_example_led5;
-static bool datasheet_init;
+static u32 override_power;
 static u8 control;
 static u8 ps_raw;
 static u8 registers[256];
@@ -54,7 +54,7 @@ static int device_property_read_u32(struct device *dev, const char *name,
 	else if (!strcmp(name, "ps_offset"))
 		*value = 3;
 	else if (!strcmp(name, "ps_power"))
-		*value = 4;
+		*value = override_power;
 	else
 		return -EINVAL;
 	return 0;
@@ -108,19 +108,16 @@ EOF
 		END { if (!copying || !found_end) exit 1 }
 	' "$source_file"
 	cat <<'EOF'
-static int check(bool example, bool led5, bool overrides, u8 low, u8 high,
+static int check(bool overrides, u8 low, u8 high,
 		 u8 offset, u8 power, u8 expected_control)
 {
 	struct i2c_client client = { .dev = { .overrides = overrides } };
 	struct em3071x_data data = { .client = &client };
 
-	datasheet_ps_example = example;
-	ps_example_led5 = led5;
 	if (em3071x_read_config(&data) ||
 	    data.ps_threshold_low != low || data.ps_threshold_high != high ||
 	    data.ps_offset != offset || data.ps_power != power) {
-		fprintf(stderr, "Incorrect configuration: example=%d overrides=%d\n",
-			example, overrides);
+		fprintf(stderr, "Incorrect configuration: overrides=%d\n", overrides);
 		return 1;
 	}
 	memset(registers, 0xff, sizeof(registers));
@@ -128,16 +125,14 @@ static int check(bool example, bool led5, bool overrides, u8 low, u8 high,
 	    registers[EM3071X_REG_PS_LOW] != low ||
 	    registers[EM3071X_REG_PS_HIGH] != high ||
 	    registers[EM3071X_REG_PS_OFFSET] != offset * 2) {
-		fprintf(stderr, "Incorrect PS register writes: example=%d overrides=%d\n",
-			example, overrides);
+		fprintf(stderr, "Incorrect PS register writes: overrides=%d\n", overrides);
 		return 1;
 	}
 	control = 0x06;
 	if (em3071x_update_ps(&data, true) || control != expected_control ||
 	    em3071x_update_ps(&data, false) ||
 	    control != (expected_control & ~EM3071X_PS_ENABLE)) {
-		fprintf(stderr, "Incorrect PS control: example=%d overrides=%d\n",
-			example, overrides);
+		fprintf(stderr, "Incorrect PS control: overrides=%d\n", overrides);
 		return 1;
 	}
 	return 0;
@@ -150,23 +145,42 @@ int main(void)
 	static const struct { u8 raw; int expected; } cases[] = {
 		{ 64, 255 }, { 65, 190 }, { 71, 184 }, { 72, 0 },
 	};
-	int value, raw;
+	int value, raw, original, power;
 	unsigned int i;
 
-	if (check(false, false, false, 64, 72, 0, 5, 0xae) ||
-	    check(true, false, false, 64, 72, 0, 7, 0xbe) ||
-	    check(true, true, false, 64, 72, 0, 5, 0xae) ||
-	    check(true, true, true, 10, 20, 3, 4, 0xa6))
+	if (check(false, 64, 72, 0, 5, 0xae))
 		return 1;
-	datasheet_ps_example = false;
-	ps_example_led5 = true;
+	for (i = 0; i <= 7; i++) {
+		override_power = i;
+		if (check(true, 10, 20, 3, i, 0x86 | (i << 3)))
+			return 1;
+	}
+	override_power = 8;
+	client.dev.overrides = true;
 	if (em3071x_read_config(&data) != -EINVAL) {
-		fprintf(stderr, "LED 5 override accepted without example profile\n");
+		fprintf(stderr, "Out-of-range LED field accepted\n");
 		return 1;
 	}
-	ps_example_led5 = false;
+	client.dev.overrides = false;
 	if (em3071x_read_config(&data))
 		return 1;
+	for (power = 0; power <= 7; power++) {
+		data.ps_power = power;
+		for (original = 0; original <= 255; original++) {
+			control = original;
+			if (em3071x_update_ps(&data, true) ||
+			    control != ((original & 0x07) | 0x80 | (power << 3))) {
+				fprintf(stderr, "PS enable changed control incorrectly\n");
+				return 1;
+			}
+			control = original;
+			if (em3071x_update_ps(&data, false) ||
+			    control != (original & ~0x80)) {
+				fprintf(stderr, "PS disable changed control incorrectly\n");
+				return 1;
+			}
+		}
+	}
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		ps_raw = cases[i].raw;
 		if (em3071x_read_ps_value(&data, &value, &raw) ||
@@ -176,7 +190,7 @@ int main(void)
 			return 1;
 		}
 	}
-	puts("Defaults, LED example and device-tree override checks passed.");
+	puts("Defaults, LED fields and device-tree override checks passed.");
 	return 0;
 }
 EOF

@@ -14,9 +14,8 @@ trap 'rm -f -- "$test_dir/test.c" "$test_dir/test"; rmdir -- "$test_dir"' EXIT
 #include <stdio.h>
 
 EOF
-	grep '^#define EM3071X_REG_' "$source_file"
+	sed -n '/^enum em3071x_register {/,/^};/p' "$source_file"
 	grep '^#define EM3071X_PS_OFFSET_SHIFT' "$source_file"
-	grep '^static bool datasheet_init' "$source_file"
 	cat <<'EOF'
 
 struct i2c_client { int unused; };
@@ -54,7 +53,7 @@ EOF
 		END { if (!copying || !found_end) exit 1 }
 	' "$source_file"
 	cat <<'EOF'
-static int check(bool profile, int failure, const struct write *expected,
+static int check(int failure, const struct write *expected,
 		 int expected_count)
 {
 	struct i2c_client client = { 0 };
@@ -66,21 +65,20 @@ static int check(bool profile, int failure, const struct write *expected,
 	};
 	int ret, limit, i;
 
-	datasheet_init = profile;
 	count = 0;
 	fail_at = failure;
 	ret = em3071x_configure_registers(&data);
 	limit = failure ? failure : expected_count;
 	if (ret != (failure ? -EIO : 0) || count != limit) {
-		fprintf(stderr, "profile=%d failure=%d ret=%d writes=%d\n",
-			profile, failure, ret, count);
+		fprintf(stderr, "failure=%d ret=%d writes=%d\n",
+			failure, ret, count);
 		return 1;
 	}
 	for (i = 0; i < limit; i++) {
 		if (writes[i].reg != expected[i].reg ||
 		    writes[i].value != expected[i].value) {
-			fprintf(stderr, "profile=%d failure=%d write=%d got=%02x:%02x\n",
-				profile, failure, i, writes[i].reg, writes[i].value);
+			fprintf(stderr, "failure=%d write=%d got=%02x:%02x\n",
+				failure, i, writes[i].reg, writes[i].value);
 			return 1;
 		}
 	}
@@ -89,10 +87,6 @@ static int check(bool profile, int failure, const struct write *expected,
 
 int main(void)
 {
-	static const struct write legacy[] = {
-		{ 0x03, 0x40 }, { 0x04, 0x48 }, { 0x0f, 0x00 },
-		{ 0x05, 0x00 }, { 0x06, 0xf0 }, { 0x07, 0xff },
-	};
 	static const struct write datasheet[] = {
 		{ 0x01, 0x00 }, { 0x02, 0x00 }, { 0x0e, 0x00 },
 		{ 0x03, 0x40 }, { 0x04, 0x48 }, { 0x0f, 0x00 },
@@ -100,19 +94,12 @@ int main(void)
 	};
 	int i;
 
-	if (!datasheet_init) {
-		fprintf(stderr, "Datasheet initialization is not enabled by default\n");
+	if (check(0, datasheet, 9))
 		return 1;
-	}
-	if (check(false, 0, legacy, 6) || check(true, 0, datasheet, 9))
-		return 1;
-	for (i = 1; i <= 6; i++)
-		if (check(false, i, legacy, 6))
-			return 1;
 	for (i = 1; i <= 9; i++)
-		if (check(true, i, datasheet, 9))
+		if (check(i, datasheet, 9))
 			return 1;
-	puts("Both initialization sequences and all write-failure paths passed.");
+	puts("Datasheet initialization sequence and all write-failure paths passed.");
 	return 0;
 }
 EOF

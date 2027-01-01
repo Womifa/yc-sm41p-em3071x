@@ -14,24 +14,43 @@
 #include <linux/workqueue.h>
 #include <linux/sensor-dev.h>
 
-#define EM3071X_REG_CONTROL		0x01
-#define EM3071X_REG_INTERRUPT		0x02
-#define EM3071X_REG_PS_LOW		0x03
-#define EM3071X_REG_PS_HIGH		0x04
-#define EM3071X_REG_ALS_LOW		0x05
-#define EM3071X_REG_ALS_MID		0x06
-#define EM3071X_REG_ALS_HIGH		0x07
-#define EM3071X_REG_PS_DATA		0x08
-#define EM3071X_REG_ALS_DATA_LOW	0x09
-#define EM3071X_REG_ALS_DATA_HIGH	0x0a
-#define EM3071X_REG_RESET		0x0e
-#define EM3071X_REG_PS_OFFSET		0x0f
-#define EM3071X_REG_ID			0x00
+enum em3071x_register {
+	EM3071X_REG_ID			= 0x00,
+	EM3071X_REG_CONTROL		= 0x01,
+	EM3071X_REG_INTERRUPT		= 0x02,
+	EM3071X_REG_PS_LOW		= 0x03,
+	EM3071X_REG_PS_HIGH		= 0x04,
+	EM3071X_REG_ALS_LOW		= 0x05,
+	EM3071X_REG_ALS_MID		= 0x06,
+	EM3071X_REG_ALS_HIGH		= 0x07,
+	EM3071X_REG_PS_DATA		= 0x08,
+	EM3071X_REG_ALS_DATA_LOW	= 0x09,
+	EM3071X_REG_ALS_DATA_HIGH	= 0x0a,
+	EM3071X_REG_RESET		= 0x0e,
+	EM3071X_REG_PS_OFFSET		= 0x0f,
+};
+
+/*
+ * CONFIG register PS_DR field (bits 5:3). Currents in the EM30718/19
+ * datasheets are nominal and marked TBD; board and LED limits are unverified.
+ */
+enum em3071x_ps_led_drive {
+	EM3071X_PS_LED_15MA	= 0,
+	EM3071X_PS_LED_30MA	= 1,
+	EM3071X_PS_LED_60MA	= 2,
+	EM3071X_PS_LED_120MA	= 3,
+	EM3071X_PS_LED_25MA	= 4,
+	EM3071X_PS_LED_50MA	= 5,
+	EM3071X_PS_LED_100MA	= 6,
+	EM3071X_PS_LED_200MA	= 7,
+};
 
 #define EM3071X_ID			0x31
+/* CONFIG bits 2:1 are set together to select the existing ALS mode. */
 #define EM3071X_ALS_ENABLE		0x06
 #define EM3071X_ALS_ENABLE_MASK		0x06
 #define EM3071X_PS_ENABLE		0x80
+/* PS enable, sleep and drive fields; preserve ALS bits when updating PS. */
 #define EM3071X_PS_CONFIG_MASK		0xf8
 #define EM3071X_PS_LED_SHIFT		3
 #define EM3071X_PS_OFFSET_SHIFT		1
@@ -47,31 +66,14 @@
 #define EM3071X_DEFAULT_PS_LOW		0x40
 #define EM3071X_DEFAULT_PS_HIGH		0x48
 #define EM3071X_DEFAULT_PS_OFFSET	0x00
-#define EM3071X_DEFAULT_PS_POWER	0x05
+#define EM3071X_DEFAULT_PS_POWER	EM3071X_PS_LED_50MA
 
 /*
  * EM30718/19 example: registers 0x03/0x04 hold 8-bit PS thresholds.
  * This driver also uses them to map polled counts, not as interrupt hysteresis.
  * The example's 8-count gap is smaller than the recommended 10-count gap.
  * Register 0x0f bits 4:1 control offset; 0 means no crosstalk compensation.
- * Register 0x01 bits 5:3 select LED drive; 7 is listed as 200 mA (TBD),
- * not a verified current or safe limit for the installed sensor and board.
  */
-#define EM3071X_EXAMPLE_PS_POWER	0x07
-
-static bool datasheet_init = true;
-module_param(datasheet_init, bool, 0444);
-MODULE_PARM_DESC(datasheet_init, "Use datasheet initialization order (default on)");
-
-static bool datasheet_ps_example;
-module_param(datasheet_ps_example, bool, 0444);
-MODULE_PARM_DESC(datasheet_ps_example,
-		 "Use experimental PS example LED setting 7 (nominal 200mA TBD)");
-
-static bool ps_example_led5;
-module_param(ps_example_led5, bool, 0444);
-MODULE_PARM_DESC(ps_example_led5,
-		 "Use existing LED setting 5 with datasheet_ps_example");
 
 struct em3071x_data;
 
@@ -85,6 +87,7 @@ struct em3071x_misc {
 struct em3071x_data {
 	struct i2c_client *client;
 	struct kref refcount;
+	/* control_lock precedes lock and serializes work cancellation. */
 	struct mutex lock;
 	struct mutex control_lock;
 	struct delayed_work als_work;
@@ -181,6 +184,7 @@ static int em3071x_update_ps(struct em3071x_data *data, bool enable)
 	if (ret)
 		return ret;
 
+	/* Disabling PS leaves its drive setting and the ALS bits untouched. */
 	if (enable) {
 		control &= ~EM3071X_PS_CONFIG_MASK;
 		control |= EM3071X_PS_ENABLE |
@@ -196,17 +200,15 @@ static int em3071x_configure_registers(struct em3071x_data *data)
 {
 	int ret;
 
-	if (datasheet_init) {
-		ret = em3071x_write_reg(data->client, EM3071X_REG_CONTROL, 0x00);
-		if (ret)
-			return ret;
-		ret = em3071x_write_reg(data->client, EM3071X_REG_INTERRUPT, 0x00);
-		if (ret)
-			return ret;
-		ret = em3071x_write_reg(data->client, EM3071X_REG_RESET, 0x00);
-		if (ret)
-			return ret;
-	}
+	ret = em3071x_write_reg(data->client, EM3071X_REG_CONTROL, 0x00);
+	if (ret)
+		return ret;
+	ret = em3071x_write_reg(data->client, EM3071X_REG_INTERRUPT, 0x00);
+	if (ret)
+		return ret;
+	ret = em3071x_write_reg(data->client, EM3071X_REG_RESET, 0x00);
+	if (ret)
+		return ret;
 
 	ret = em3071x_write_reg(data->client, EM3071X_REG_PS_LOW,
 				data->ps_threshold_low);
@@ -283,6 +285,10 @@ static int em3071x_report_als_locked(struct em3071x_data *data)
 
 	data->last_als_raw = raw;
 	data->als_last_valid = true;
+
+	/* A successful register read, not a sensor conversion-ready interrupt. */
+	sysfs_notify(&data->client->dev.kobj, NULL, "als_raw");
+	sysfs_notify(&data->client->dev.kobj, NULL, "als_lux");
 
 	return 0;
 }
@@ -729,12 +735,6 @@ static int em3071x_read_config(struct em3071x_data *data)
 	u32 value;
 	int ret;
 
-	if (ps_example_led5 && !datasheet_ps_example) {
-		dev_err(&data->client->dev,
-			"ps_example_led5 requires datasheet_ps_example\n");
-		return -EINVAL;
-	}
-
 	ret = em3071x_read_dt_u32(&data->client->dev, "poll_delay_ms",
 				  EM3071X_DEFAULT_POLL_MS, &value);
 	if (ret)
@@ -765,10 +765,8 @@ static int em3071x_read_config(struct em3071x_data *data)
 	data->ps_offset = value;
 
 	ret = em3071x_read_dt_u32(&data->client->dev, "ps_power",
-				  datasheet_ps_example && !ps_example_led5 ?
-				  EM3071X_EXAMPLE_PS_POWER :
 				  EM3071X_DEFAULT_PS_POWER, &value);
-	if (ret || value > 7)
+	if (ret || value > EM3071X_PS_LED_200MA)
 		return ret ? ret : -EINVAL;
 	data->ps_power = value;
 
@@ -819,10 +817,6 @@ static int em3071x_probe(struct i2c_client *client,
 
 	mutex_lock(&data->lock);
 	ret = em3071x_configure_registers(data);
-	if (!ret && !datasheet_init)
-		ret = em3071x_update_als(data, false);
-	if (!ret && !datasheet_init)
-		ret = em3071x_update_ps(data, false);
 	mutex_unlock(&data->lock);
 	if (ret) {
 		ret = dev_err_probe(&client->dev, ret,
@@ -968,10 +962,11 @@ static int em3071x_resume(struct device *dev)
 		ret = em3071x_update_als(data, true);
 	if (!ret && data->ps_enabled)
 		ret = em3071x_update_ps(data, true);
-	if (!ret && data->als_enabled)
-		ret = em3071x_report_als_locked(data);
 	if (!ret && data->ps_enabled)
 		ret = em3071x_report_ps_locked(data);
+	/* Publish ALS only after PS restoration has succeeded. */
+	if (!ret && data->als_enabled)
+		ret = em3071x_report_als_locked(data);
 	if (ret) {
 		int cleanup_ret;
 

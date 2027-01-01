@@ -42,6 +42,7 @@ cd ~/em3071x
 sh tests/init_sequence_test.sh
 sh tests/ps_example_test.sh
 sh tests/als_lux_test.sh
+sh tests/resume_test.sh
 make -C /usr/src/linux-headers-6.1-rockchip M="$PWD" ARCH=arm64 modules
 /usr/sbin/modinfo -F vermagic em3071x_combined.ko
 ```
@@ -88,6 +89,12 @@ die Helligkeit in Lux. Deaktiviert melden sie `No data available`.
 Der Lux-Wert ist die
 [nominelle Datenblattkalibrierung](./drivers/em3071x/README.md#lux-value)
 (247 Counts = 100 Lux) und wurde nicht mit einem Luxmeter am Panel geprüft.
+
+Ein Dienst kann auf `als_raw` oder `als_lux` mit `poll()` und `POLLPRI` auf
+erfolgreiche ALS-Abtastungen warten, statt laufend zu lesen. Vor dem Warten und
+nach jeder Meldung muss er das Attribut ab Offset 0 lesen. Die Meldung beweist
+keine neue Sensorwandlung; Details und Einschränkungen stehen in der
+[Treiberdokumentation](./drivers/em3071x/README.md#als-sampling-notifications).
 
 Der Näherungswert ist
 [nicht monoton zum Abstand](./drivers/em3071x/README.md#ps-value-is-not-monotonic-in-distance):

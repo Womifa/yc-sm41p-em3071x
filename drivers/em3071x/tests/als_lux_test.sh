@@ -7,7 +7,8 @@ test_dir=$(mktemp -d)
 trap 'rm -f -- "$test_dir/test.c" "$test_dir/test"; rmdir -- "$test_dir"' EXIT
 
 {
-	grep -E '^#define EM3071X_(REG_ALS_DATA_(LOW|HIGH)|ALS_COUNTS_PER_100LUX)' "$source_file"
+	sed -n '/^enum em3071x_register {/,/^};/p' "$source_file"
+	grep '^#define EM3071X_ALS_COUNTS_PER_100LUX' "$source_file"
 	cat <<'EOF'
 #include <errno.h>
 #include <stdbool.h>
@@ -19,11 +20,30 @@ typedef unsigned char u8;
 #define DIV_ROUND_CLOSEST(x, d) (((x) + (d) / 2) / (d))
 #define sysfs_emit(buf, ...) sprintf(buf, __VA_ARGS__)
 
-struct device { int raw, error; };
+struct kobject { int unused; };
+struct device { struct kobject kobj; int raw, error; };
 struct device_attribute;
-struct i2c_client { int unused; };
-struct em3071x_data { struct i2c_client *client; };
+struct i2c_client { struct device dev; };
+struct em3071x_data {
+	struct i2c_client *client;
+	int last_als_raw;
+	bool als_last_valid;
+};
 static u8 als_low, als_high, fail_reg;
+static int raw_notifications, lux_notifications, unexpected_notifications;
+
+static void sysfs_notify(struct kobject *kobj, const char *dir, const char *attr)
+{
+	(void)kobj;
+	if (dir)
+		unexpected_notifications++;
+	else if (!strcmp(attr, "als_raw"))
+		raw_notifications++;
+	else if (!strcmp(attr, "als_lux"))
+		lux_notifications++;
+	else
+		unexpected_notifications++;
+}
 
 static int em3071x_read_reg(struct i2c_client *client, u8 reg, u8 *value)
 {
@@ -51,6 +71,12 @@ EOF
 	awk '
 		/^static int em3071x_read_als_value\(/ { copying = 1 }
 		/^static int em3071x_read_ps_value\(/ && copying { found_end = 1; exit }
+		copying { print }
+		END { if (!copying || !found_end) exit 1 }
+	' "$source_file"
+	awk '
+		/^static int em3071x_report_als_locked\(/ { copying = 1 }
+		/^static int em3071x_report_ps_locked\(/ && copying { found_end = 1; exit }
 		copying { print }
 		END { if (!copying || !found_end) exit 1 }
 	' "$source_file"
@@ -93,6 +119,22 @@ int main(void)
 	fail_reg = EM3071X_REG_ALS_DATA_HIGH;
 	if (em3071x_read_als_value(&data, &raw) != -EIO)
 		return 1;
+	if (em3071x_report_als_locked(&data) != -EIO ||
+	    data.als_last_valid || raw_notifications || lux_notifications)
+		return 1;
+	fail_reg = 0;
+	if (em3071x_report_als_locked(&data) || !data.als_last_valid ||
+	    data.last_als_raw != 0xabc || raw_notifications != 1 ||
+	    lux_notifications != 1 || unexpected_notifications)
+		return 1;
+	if (em3071x_report_als_locked(&data) || raw_notifications != 2 ||
+	    lux_notifications != 2 || unexpected_notifications)
+		return 1;
+	fail_reg = EM3071X_REG_ALS_DATA_LOW;
+	if (em3071x_report_als_locked(&data) != -EIO ||
+	    data.last_als_raw != 0xabc || raw_notifications != 2 ||
+	    lux_notifications != 2 || unexpected_notifications)
+		return 1;
 
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		dev.raw = cases[i].raw;
@@ -106,7 +148,7 @@ int main(void)
 	dev.error = -ENODATA;
 	if (als_lux_show(&dev, NULL, buf) != -ENODATA)
 		return 1;
-	puts("ALS raw extraction and lux conversion checks passed.");
+	puts("ALS raw extraction, notifications and lux conversion checks passed.");
 	return 0;
 }
 EOF
